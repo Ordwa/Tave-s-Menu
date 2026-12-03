@@ -19,7 +19,9 @@ local DEFAULTS = {
     debuffs = {},  -- { { name=, spellId=, ids={}, enabled=, color=, flat= }, ... }
     colors = {},   -- colori personalizzati per barra (vuoto = predefiniti)
     flat = {},     -- barre senza sfumatura (vuoto = tutte con sfumatura)
+    group = {},    -- gruppo delle barre fisse (vuoto = gruppo 1); i debuff usano d.group
 }
+local MAX_GROUPS = 6
 local SPACING = 0
 local MAX_DEBUFFS = 6
 local TEXTURE = "Interface\\TargetingFrame\\UI-StatusBar"   -- con sfumatura (effetto 3D)
@@ -250,7 +252,35 @@ comboFrame.text = comboFrame:CreateFontString(nil, "OVERLAY")
 comboFrame.text:SetFont(STANDARD_TEXT_FONT, 32, "OUTLINE")
 comboFrame.text:SetTextColor(1, 1, 1)
 comboFrame.text:SetPoint("CENTER", 0, 0)
-local containers = { container, debuffContainer, comboFrame }
+
+-- gruppi di barre: 1 = principale, 2 = aure (agganciato sotto), 3.. = liberi
+local groups = { container, debuffContainer }
+for i = 3, MAX_GROUPS do
+    groups[i] = MakeContainer("TavesBarGroup" .. i, "g" .. i .. "x", "g" .. i .. "y", -360, -40 - (i - 3) * 80)
+end
+-- etichetta "Gruppo N", visibile solo mentre si tiene SHIFT per spostare
+for i, c in ipairs(groups) do
+    c.tag = CreateFrame("Frame", nil, c)
+    c.tag:SetAllPoints()
+    c.tag:SetFrameStrata("HIGH")
+    local bg = c.tag:CreateTexture(nil, "BACKGROUND")
+    bg:SetAllPoints()
+    bg:SetColorTexture(0.1, 0.35, 0.7, 0.75)
+    local t = c.tag:CreateFontString(nil, "OVERLAY")
+    t:SetFont(STANDARD_TEXT_FONT, 11, "OUTLINE")
+    t:SetTextColor(1, 1, 1)
+    t:SetPoint("CENTER")
+    t:SetText("Gruppo " .. i)
+    c.tag:Hide()
+end
+local containers = { comboFrame }
+for _, c in ipairs(groups) do containers[#containers + 1] = c end
+
+local function GroupIndex(n, default)
+    n = tonumber(n)
+    if n and groups[n] then return n end
+    return default
+end
 
 local function PlaceContainer()
     for _, c in ipairs(containers) do c.Place() end
@@ -259,7 +289,12 @@ end
 -- i box catturano il mouse solo mentre SHIFT e' premuto: altrimenti i clic passano al gioco
 local function UpdateMouse()
     local on = db ~= nil and not db.locked and IsShiftKeyDown()
-    for _, c in ipairs(containers) do c:EnableMouse(on) end
+    comboFrame:EnableMouse(on)
+    for _, c in ipairs(groups) do   -- solo i gruppi con almeno una barra
+        local show = on and c.used or false
+        c:EnableMouse(show)
+        c.tag:SetShown(show)
+    end
     comboFrame.bg:SetShown(on)   -- con SHIFT premuto si vede il riquadro da afferrare
     if on and comboFrame.text:GetText() == "" then comboFrame.text:SetText("0") end
 end
@@ -423,7 +458,14 @@ local function BuildDebuffContainer(f, spec, ids)
 end
 
 local function ConfigureDebuffBar(f, spec)
-    f:SetParent(spec.cont)
+    if f:GetParent() ~= spec.cont then
+        if InCombat() then   -- cambio di gruppo: lo applico all'uscita dal combattimento
+            pendingApply = true
+            spec.cont = f:GetParent()
+        else
+            f:SetParent(spec.cont)
+        end
+    end
     f:SetSize(db.width, db.height)
     f.spec = spec
 
@@ -432,6 +474,7 @@ local function ConfigureDebuffBar(f, spec)
     local c = spec.color or COLORS.debuff
     local styleKey = table.concat({
         db.width, db.height, spec.flat and "f" or "g", spec.d.kind or "debuff", spec.d.any and "any" or "mine",
+        AuraUnit(spec.d),
         string.format("%.3f,%.3f,%.3f", c[1], c[2], c[3]),
     }, "|")
 
@@ -612,7 +655,8 @@ end
 local lastSig
 
 local function Layout()
-    local ys = { [container] = 0, [debuffContainer] = 0 }
+    local ys = {}
+    for _, c in ipairs(groups) do ys[c] = 0 end
     for _, spec in ipairs(specs) do
         local b = spec.frame
         if b and spec.visible then
@@ -625,7 +669,7 @@ local function Layout()
             b:Hide()
         end
     end
-    for _, c in ipairs(containers) do
+    for _, c in ipairs(groups) do
         c:SetWidth(db.width)
         c:SetHeight(math.max(db.height, ys[c] - SPACING))
     end
@@ -718,7 +762,7 @@ function Apply()
     for _, f in ipairs(FIXED) do
         if db.bars[f.key] then
             specs[#specs + 1] = {
-                kind = f.key, visible = true, cont = container,
+                kind = f.key, visible = true, cont = groups[GroupIndex(db.group[f.key], 1)],
                 color = db.colors[f.key], flat = db.flat[f.key],
             }
         end
@@ -727,7 +771,7 @@ function Apply()
         if d.enabled then
             specs[#specs + 1] = {
                 kind = "debuff", d = d, name = d.name,
-                visible = true, cont = debuffContainer,
+                visible = true, cont = groups[GroupIndex(d.group, 2)],
                 color = d.color, flat = d.flat,
             }
         end
@@ -752,6 +796,8 @@ function Apply()
         if f.aura then f.aura:Hide() end
     end
     lastSig = nil
+    for _, c in ipairs(groups) do c.used = false end
+    for _, spec in ipairs(specs) do spec.cont.used = true end
     UpdateMouse()
     Refresh()
     Layout()
@@ -862,6 +908,7 @@ end
 local function ResetPosition()
     if not db then return end
     db.x, db.y, db.dx, db.dy, db.cx, db.cy = nil, nil, nil, nil, nil, nil
+    for i = 3, MAX_GROUPS do db["g" .. i .. "x"], db["g" .. i .. "y"] = nil, nil end
     PlaceContainer()
 end
 
@@ -894,8 +941,26 @@ local function BuildOptions()
     close:SetPoint("TOPRIGHT", -6, -6)
 
     MakeSection(opt, -44, "Barre da mostrare")
-    local fixedChecks, fixedStyles = {}, {}
+    local fixedChecks, fixedStyles, fixedGroups = {}, {}, {}
     for i, f in ipairs(FIXED) do
+        -- gruppo della barra: clic sinistro avanti, destro indietro
+        local gb = CreateFrame("Button", nil, opt, "UIPanelButtonTemplate")
+        gb:SetSize(72, 20)
+        gb:SetPoint("TOPLEFT", 116, -64 - (i - 1) * 24)
+        gb:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        function gb.Update()
+            gb:SetText("Gruppo " .. GroupIndex(db.group[f.key], 1))
+        end
+        gb:SetScript("OnClick", function(_, button)
+            local n = GroupIndex(db.group[f.key], 1)
+            n = (n - 1 + (button == "RightButton" and -1 or 1)) % MAX_GROUPS + 1
+            db.group[f.key] = (n ~= 1) and n or nil
+            gb.Update()
+            Apply()
+        end)
+        Tip(gb, "Gruppo in cui sta la barra\nClic sinistro: successivo, destro: precedente")
+        fixedGroups[#fixedGroups + 1] = gb
+
         local cb = MakeCheck(opt, 24, -62 - (i - 1) * 24, f.label, function(v)
             db.bars[f.key] = v
             Apply()
@@ -1013,6 +1078,7 @@ local function BuildOptions()
             local on
             if cb.group == "kind" then on = ((d.kind == "buff") and "buff" or "debuff") == cb.value
             elseif cb.group == "unit" then on = AuraUnit(d) == cb.value
+            elseif cb.group == "box" then on = GroupIndex(d.group, 2) == cb.value
             else on = (cb.value == (not d.any)) end
             cb:SetChecked(on)
         end
@@ -1028,6 +1094,8 @@ local function BuildOptions()
         elseif group == "unit" then
             local default = (d.kind == "buff") and "player" or "target"
             d.unit = (value ~= default) and value or nil
+        elseif group == "box" then
+            d.group = (value ~= 2) and value or nil
         else
             d.any = (not value) or nil
         end
@@ -1037,7 +1105,7 @@ local function BuildOptions()
     end
     local function BuildMenu()
         menu = CreateFrame("Frame", "TavesBarRowMenu", UIParent, BackdropTemplateMixin and "BackdropTemplate" or nil)
-        menu:SetSize(200, 234)
+        menu:SetSize(200, 298)
         menu:SetFrameStrata("FULLSCREEN_DIALOG")
         menu:SetFrameLevel(20)
         menu:SetClampedToScreen(true)
@@ -1093,6 +1161,17 @@ local function BuildOptions()
         Header("Di chi")
         Option("mine", true, "Solo miei")
         Option("mine", false, "Anche di altri")
+        Header("Gruppo")
+        -- su due colonne, per non allungare troppo il menu
+        for n = 1, MAX_GROUPS do
+            local rowY = y
+            Option("box", n, tostring(n))
+            local cb = menuChecks[#menuChecks]
+            local col = (n - 1) % 3
+            cb:ClearAllPoints()
+            cb:SetPoint("TOPLEFT", 12 + col * 60, rowY + 2)
+            if col < 2 then y = rowY end
+        end
     end
     local function ShowRowMenu(anchor, index)
         if not menu then BuildMenu() end
@@ -1136,7 +1215,7 @@ local function BuildOptions()
         r.cfg:SetSize(104, 20)
         r.cfg:SetPoint("RIGHT", sw, "LEFT", -6, 0)
         r.cfg:SetScript("OnClick", function(self) ShowRowMenu(self, i) end)
-        Tip(r.cfg, "Clic per scegliere: Buff o Debuff, su chi controllarlo,\ne se solo i tuoi o anche quelli di altri")
+        Tip(r.cfg, "Clic per scegliere: Buff o Debuff, su chi controllarlo,\nse solo i tuoi o anche quelli di altri, e in quale gruppo")
         r.text:SetPoint("RIGHT", r.cfg, "LEFT", -4, 0)
 
         r.del:SetScript("OnClick", function()
@@ -1185,6 +1264,7 @@ local function BuildOptions()
     function opt.Refresh()
         for _, cb in ipairs(fixedChecks) do cb:SetChecked(db.bars[cb.key]) end
         for _, sw in ipairs(fixedStyles) do sw.Update() end
+        for _, gb in ipairs(fixedGroups) do gb.Update() end
         for _, sl in ipairs(sliders) do
             sl.busy = true
             sl:SetValue(db[sl.key])
